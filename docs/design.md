@@ -577,10 +577,76 @@ Common fields: `id`, `type`, `owner`, `seq`, `status`, `title`, `body`, `refs`.
 
 ## Open questions
 
-- What state genuinely needs to cross lanes? The entry types above are a
-  hypothesis and should be validated against one real workstream.
-- Should the hub read lane state from the board only, or also fold in
-  `list_events` transcripts?
+Status as of the wayfarer engagement. Neither is closed; each records what
+evidence exists and what would close it.
+
+- **Is the entry-type set right?** *Partially supported.* The board for this
+  engagement holds 149 records over 76 entry ids, and all five types were used
+  (finding 91, task 35, question 13, contract 8, blocker 2 records). No sixth
+  type was needed, but the sample is one target and one operator. Contracts and
+  blockers are rare and high-value; findings dominate. *Would close it:* a
+  second, differently shaped target (for example one with auth) run without
+  adding a type.
+- **Should the hub read lane state from the board only, or also fold in
+  transcripts (`list_events`)?** *Undecided; leaning board-only.* Folding in
+  transcripts reintroduces the unstructured, compacting prose state the board
+  exists to replace. *Would close it:* a case where a decision was made in a lane
+  and never reached the board despite the "if it is not on the board, it did not
+  happen" rule.
+
+## Failure modes
+
+What happens today, from reading `bin/board.mjs` and the tests. "Gap" marks
+behavior that is a deliberate trade-off or not yet handled.
+
+| Failure | Behavior now | Status |
+|---|---|---|
+| Two lanes append at once | Each writes only its own `<lane>.jsonl`, so there is no shared file to conflict on. | Structural |
+| Lane tries to supersede another lane's entry | CLI refuses and tells the lane to raise a `question` to the hub. | Enforced, tested |
+| Lanes see different boards (worktree copies) | Board resolved via `--git-common-dir`; `board where` exposes the path. | Fixed, `test/shared-board.sh` |
+| Lane running a stale CLI | Shared-board test names the lane. Fix is `git merge main` in that worktree. | Detected, manual fix |
+| Corrupt or truncated JSONL line (crash mid-append) | `fold` aborts the whole read with `corrupt line N in <file>`. Fail-fast, so a bad record can never be silently skipped. | Gap: one bad line blocks every read until repaired |
+| Clock skew between machines | `seq` is a wall-clock ISO timestamp (millisecond resolution), not a counter. Cross-lane ordering is correct only while lanes share a clock, which holds on one machine. Ties fall back to stable sort order. | Gap: would break if lanes span machines |
+| Lane session restarts | Session id changes; none is stored. Routing re-resolves at dispatch (spec 2.2). | By design |
+| Lane busy or missed the wake signal | Task is written before the signal, so the work is still on the board. | By design |
+| No live session matches a lane | Operator told which lane and the register command; task stays on the board (2.4). | By design |
+| Lane reports green but is wrong | Hub re-runs the claim at the lane's branch tip before accepting (6.1); specs must be shown red first. | Process, partly guarded |
+| Secret or home path staged for commit | Pre-commit disclosure guard blocks; never bypassed. | Enforced |
+
+## Alternatives considered for the board
+
+| Option | Why not (here) |
+|---|---|
+| Shared database or SQLite | A single writer-contended file or a server to run, no free diff or blame, and harder to template. Per-lane files make conflicts impossible instead of locked. |
+| Message queue or event bus | Gives push activation, but messages are consumed and gone. The requirement is a durable, queryable record any lane can re-read, with the human able to audit it. |
+| One shared JSON or Markdown file | Concurrent edits collide, and last-write-wins would silently destroy another lane's entry. |
+| Transcripts as shared state | They compact, they are prose, and they cannot be queried for facts. This is the problem statement. |
+| Board on lane branches | Branch isolation gives each lane a divergent view (decision 1). |
+
+The accepted costs: no change notification (see below), and reads re-fold every
+log each call. That is cheap at this size and is the first thing to revisit if
+logs grow large.
+
+## Proposed next steps (not built)
+
+Ordered by how much of the gap to a classic blackboard each closes.
+
+1. **Change-triggered activation.** Today the hub dispatches. A small watcher
+   could poll `board/entries/*.jsonl` (via `Monitor` or `/loop`), detect new
+   records addressed to a lane, and send the wake signal. Open design point:
+   debouncing and what to do when the target lane is not live. The task stays
+   on the board either way, so a missed wake is recoverable.
+2. **Attributed CI results.** Containers have no lane session. A dedicated `ci`
+   pseudo-lane with its own append-only log keeps the one-writer-per-file rule
+   and gives CI findings a clear author.
+3. **Unattended lanes.** Scheduled lanes can write but cannot be woken. The
+   watcher in (1) would pick up what they write, which covers this without new
+   plumbing.
+4. **Counter-based `seq`.** Replace or supplement the timestamp with a
+   per-board monotonic counter if lanes ever run on more than one machine.
+5. **Tolerant fold with repair.** Optionally quarantine a corrupt line and warn,
+   instead of aborting, behind an explicit flag. Fail-fast stays the default.
+6. **Derived state beyond git.** PRs and tickets through `gh` or a tracker.
 
 ## Borrowed from prior art
 
@@ -663,28 +729,31 @@ CLI. The shared-board test reports a stale lane by name.
 
 ## System under test
 
-This section predates the target registry (`targets/`, decided in
-`contract_d350537b`). wayfarer is now the first registered target rather than a
-hardwired one; process 4.0 in the data flow above, and
-[targets/README.md](../targets/README.md), describe how a run resolves its
-target. What follows still describes a target that declares `start` and
-`appDir`.
+The hub owns no product code; a run resolves its target through the registry.
+Process 4.0 above and [targets/README.md](../targets/README.md) are the
+authoritative description. The decision is recorded in `contract_d350537b`.
 
-The app under test is `wayfarer` (a Next.js wizard app in a sibling checkout).
-`playwright.config.ts` resolves it as `<main checkout>/../wayfarer`, anchored on
-the main checkout for the same reason the board is -- a path relative to the
-config file would resolve differently inside each lane worktree.
+How a run picks its subject, in order:
 
-Two modes, chosen by whether `BASE_URL` is set:
+1. **Target:** `TARGET` env var, else `default` in `targets/config.json`.
+2. **Base URL:** an explicit `BASE_URL`, the value `deployed` (the target's
+   `deployedUrl`), or, when unset, a local build if the descriptor has both
+   `start` and `appDir`. With none of these the resolver stops with an error
+   rather than guessing (spec 4.2).
 
-- **unset** -- Playwright builds and serves the app itself via `webServer`, so a
-  run is self-contained and needs no "start the app first" step. This is the
-  pattern wayfarer's own suite already used, and it is what CI containers want.
-- **set** -- the suite tests that URL and starts nothing, for running against a
-  deployed environment.
+All of this goes through one module, `tests/lib/target.mjs`, imported
+unchanged by `playwright.config.ts`, `jest.config.mjs` and the k6 preflight.
+Two anchoring choices matter in a multi-worktree setup:
 
-`APP_DIR` overrides the checkout, so the same suite can be pointed at another
-app without editing config.
+- `targets/` is tracked content, so each worktree resolves its **own** copy: a
+  lane editing a `target.json` tests its edit.
+- `appDir` is relative to the **main** checkout (found via
+  `git rev-parse --git-common-dir`, the same trick the board uses), so every
+  worktree agrees on where a local app checkout lives.
 
-k6 is the exception: it does not start the app, so the load lane needs an
-instance already running.
+wayfarer (a Next.js wizard app in a sibling checkout) is the first registered
+target, and `example` is the permanent proof that pointing at a new project
+needs no app knowledge. `APP_DIR` overrides `appDir` for one run. k6 never
+starts an app: the load preflight skips with exit 0 and an explicit message
+when nothing answers.
+
