@@ -519,7 +519,8 @@ No file is ever written by two sessions. Write conflicts become structurally
 impossible rather than something to lock around.
 
 The queryable board state is *derived* by folding those logs — last write per
-entry id wins, ordered by sequence.
+entry id wins, ordered by `seq` (an ISO timestamp written at append time, so
+ordering across lanes assumes one clock; see Failure modes).
 
 ### 3. Single-owner entries
 
