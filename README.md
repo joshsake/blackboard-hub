@@ -302,7 +302,7 @@ the targets, and the board history you accrete yourself.
 ## Tests
 
 ```bash
-npm run test:board     # 55 checks: ownership, fold semantics, fan-out, registration, board sharing, init-hub
+npm run test:board     # 74 checks: ownership, fold semantics, fan-out, registration, board sharing, init-hub
 npx playwright test    # 27 specs against the default target (24 wayfarer + 3 starter)
 npm run test:api:jest  # 19 no-network tests: the api lane's URL/contract oracles
 ```
